@@ -1,0 +1,26 @@
+# 本地数据与实验产物
+/data/
+/outputs/
+/remote*/
+/smoke_outputs/
+/tmp/
+/archive/
+*.pt
+*.pth
+*.npz
+!/weights/
+/weights/*
+!/weights/c101.pt
+
+# 编辑器、缓存和构建文件
+.vscode/
+.codex-attachments/
+.tmp_pytest/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/

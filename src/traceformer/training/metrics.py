@@ -122,25 +122,27 @@ class EVUAVMetricAccumulator:
         reference_frame_count = int(duration / self.frame_ms)
         self.frame_count += reference_frame_count
 
-        for frame_index in range(reference_frame_count + 1):
-            frame_start = frame_index * self.frame_ms
-            frame_end = (frame_index + 1) * self.frame_ms
-            frame_mask = (timestamps_ms > frame_start) & (timestamps_ms < frame_end)
-            frame_objects = torch.unique(object_ids[frame_mask])
-            for object_id in frame_objects.tolist():
+        # 按时间切片，避免阈值搜索时每一帧都扫描完整序列。两端仍为开区间。
+        if (timestamps_ms[1:] < timestamps_ms[:-1]).any():
+            timestamps_ms, order = timestamps_ms.sort()
+            labels, object_ids = labels[order], object_ids[order]
+            prediction, coordinates = prediction[order], coordinates[order]
+        edges = torch.arange(reference_frame_count + 2, dtype=torch.float64) * self.frame_ms
+        starts = torch.searchsorted(timestamps_ms, edges[:-1], right=True)
+        stops = torch.searchsorted(timestamps_ms, edges[1:])
+        for start, stop in zip(starts.tolist(), stops.tolist()):
+            ids, targets = object_ids[start:stop], labels[start:stop]
+            detected = prediction[start:stop]
+            for object_id in torch.unique(ids[targets]).tolist():
                 if object_id == 0:
                     continue
-                object_mask = frame_mask & (object_ids == object_id) & labels
-                positive_count = int(object_mask.sum().item())
-                if positive_count == 0:
-                    continue
+                object_mask = (ids == object_id) & targets
                 self.object_instances += 1
-                detected_fraction = float(prediction[object_mask].float().mean().item())
+                detected_fraction = float(detected[object_mask].float().mean().item())
                 if detected_fraction >= self.object_correct_fraction:
                     self.detected_objects += 1
 
-            false_mask = frame_mask & ~labels & prediction
-            false_coordinates = coordinates[false_mask].tolist()
+            false_coordinates = coordinates[start:stop][~targets & detected].tolist()
             point_counts: dict[tuple[int, int], int] = {}
             for x, y in false_coordinates:
                 point = (int(x), int(y))

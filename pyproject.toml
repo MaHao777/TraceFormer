@@ -10,6 +10,10 @@ readme = "README.md"
 requires-python = ">=3.10,<3.13"
 dependencies = ["torch>=2.10", "numpy", "scipy", "PyYAML", "scikit-learn>=1.3"]
 
+[project.optional-dependencies]
+# 流式 CPU 推理加速。
+stream = ["numba"]
+
 [project.urls]
 Repository = "https://github.com/MaHao777/TraceFormer"
 
@@ -28,3 +32,6 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

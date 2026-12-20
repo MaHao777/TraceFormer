@@ -1,22 +1,7 @@
-"""Residual transformer blocks built from bidirectional sparse cone attention."""
-
-from __future__ import annotations
-
-from dataclasses import dataclass
-from typing import Any
+"""历史摘要注意力与前馈残差更新。"""
 
 import torch
 from torch import nn
-
-
-@dataclass(frozen=True)
-class ConeAttentionOutput:
-    features: torch.Tensor
-
-
-@dataclass(frozen=True)
-class ConeTransformerOutput:
-    token_features: torch.Tensor
 
 
 class ConeTransformerBlock(nn.Module):
@@ -41,27 +26,15 @@ class ConeTransformerBlock(nn.Module):
         )
         self.residual_dropout = nn.Dropout(dropout)
 
-    def forward(
-        self,
-        tokens: torch.Tensor,
-        token_coords: torch.Tensor,
-        token_batch_indices: torch.Tensor,
-        *,
-        geometry: Any = None,
-    ) -> torch.Tensor:
-        attention = self.attention(
-            self.attention_norm(tokens),
-            token_coords,
-            token_batch_indices,
-            geometry=geometry,
-        )
-        tokens = tokens + self.residual_dropout(attention.features)
+    def forward(self, tokens, geometry, query=None):
+        # 末层以首事件查询作为残差，防止同一块后续事件泄露。
+        source = self.attention_norm(tokens)
+        target = None if query is None else self.attention_norm(query)
+        features = self.attention(source, geometry, target)
+        return self.update(tokens if query is None else query, features)
+
+    def update(self, tokens: torch.Tensor, attention_features: torch.Tensor) -> torch.Tensor:
+        # 流式编码器先查询历史缓存，再沿用相同的残差和前馈更新。
+        tokens = tokens + self.residual_dropout(attention_features)
         tokens = tokens + self.residual_dropout(self.feed_forward(self.feed_forward_norm(tokens)))
         return tokens
-
-
-__all__ = [
-    "ConeTransformerBlock",
-    "ConeAttentionOutput",
-    "ConeTransformerOutput",
-]

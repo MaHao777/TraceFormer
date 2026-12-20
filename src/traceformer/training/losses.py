@@ -19,19 +19,11 @@ def binary_focal_loss(
     targets = targets.to(dtype=logits.dtype)
     if len(logits) == 0:
         return logits.sum() * 0.0
-    cross_entropy = F.binary_cross_entropy_with_logits(
-        logits, targets, reduction="none"
-    )
+    cross_entropy = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
     probabilities = torch.sigmoid(logits)
-    target_probability = probabilities * targets + (1 - probabilities) * (
-        1 - targets
-    )
+    target_probability = probabilities * targets + (1 - probabilities) * (1 - targets)
     alpha_factor = alpha * targets + (1 - alpha) * (1 - targets)
-    return (
-        alpha_factor
-        * (1 - target_probability).pow(gamma)
-        * cross_entropy
-    ).mean()
+    return (alpha_factor * (1 - target_probability).pow(gamma) * cross_entropy).mean()
 
 
 def binary_dice_loss(
@@ -43,9 +35,7 @@ def binary_dice_loss(
 ) -> torch.Tensor:
     targets = targets.to(dtype=logits.dtype)
     if batch_indices is None:
-        batch_indices = torch.zeros(
-            len(logits), dtype=torch.long, device=logits.device
-        )
+        batch_indices = torch.zeros(len(logits), dtype=torch.long, device=logits.device)
     if len(logits) == 0:
         return logits.sum() * 0.0
     probabilities = torch.sigmoid(logits)
@@ -56,38 +46,8 @@ def binary_dice_loss(
         sample_targets = targets[mask]
         intersection = torch.sum(sample_probabilities * sample_targets)
         denominator = sample_probabilities.sum() + sample_targets.sum()
-        sample_losses.append(
-            1.0 - (2.0 * intersection + smooth) / (denominator + smooth)
-        )
+        sample_losses.append(1.0 - (2.0 * intersection + smooth) / (denominator + smooth))
     return torch.stack(sample_losses).mean()
-
-
-def frame_cell_objectness_loss(
-    cell_logits: torch.Tensor,
-    event_cell_indices: torch.Tensor,
-    event_targets: torch.Tensor,
-    *,
-    alpha: float = 0.75,
-    gamma: float = 2.0,
-) -> torch.Tensor:
-    """按单元内事件标签最大值监督对象置信度。"""
-
-    if len(event_targets) == 0:
-        return cell_logits.sum() * 0.0
-    cell_targets = cell_logits.new_zeros(len(cell_logits))
-    cell_targets.scatter_reduce_(
-        0,
-        event_cell_indices,
-        event_targets.to(dtype=cell_logits.dtype),
-        reduce="amax",
-        include_self=True,
-    )
-    return binary_focal_loss(
-        cell_logits,
-        cell_targets,
-        alpha=alpha,
-        gamma=gamma,
-    )
 
 
 def object_frame_recall_loss(
@@ -176,13 +136,14 @@ def false_alarm_pixel_loss(
         ),
         dim=1,
     )
-    unique_group_coordinates, inverse = torch.unique(
-        group_coordinates,
-        dim=0,
-        return_inverse=True,
-    )
+    # 混合进制编码帧和像素，避免 GPU 上按整行比较坐标。
+    bases = group_coordinates.amax(dim=0) + 1
+    frame = group_coordinates[:, 0] * bases[1] + group_coordinates[:, 1]
+    area = bases[2] * bases[3]
+    key = frame * area + group_coordinates[:, 2] * bases[3] + group_coordinates[:, 3]
+    pixels, inverse = torch.unique(key, sorted=True, return_inverse=True)
     pixel_maximum = torch.full(
-        (int(inverse.max().item()) + 1,),
+        (len(pixels),),
         -torch.inf,
         dtype=logits.dtype,
         device=logits.device,
@@ -194,25 +155,18 @@ def false_alarm_pixel_loss(
         reduce="amax",
         include_self=True,
     )
-    frame_coordinates = unique_group_coordinates[:, :2]
-    unique_frames, frame_inverse = torch.unique(
-        frame_coordinates,
-        dim=0,
-        return_inverse=True,
-    )
-    frame_losses: list[torch.Tensor] = []
-    for frame_index in range(len(unique_frames)):
-        frame_pixels = pixel_maximum[frame_inverse == frame_index]
-        hard_pixels = torch.topk(
-            frame_pixels,
-            k=min(int(topk_per_frame), len(frame_pixels)),
-            largest=True,
-            sorted=False,
-        ).values
-        frame_losses.append(
-            F.softplus(hard_pixels - float(logit_margin)).mean()
-        )
-    return torch.stack(frame_losses).mean()
+    # 先按分数降序，再稳定分帧。每帧仅取前 K 个，每帧权重相等。
+    frames = pixels // area
+    order = pixel_maximum.argsort(descending=True)
+    order = order[frames[order].argsort(stable=True)]
+    _, counts = torch.unique_consecutive(frames, return_counts=True)
+    starts = counts.cumsum(0) - counts
+    k = min(int(topk_per_frame), len(pixels))
+    rank = torch.arange(k, device=logits.device)
+    indices = (starts[:, None] + rank).clamp_max(len(pixels) - 1)
+    hard = pixel_maximum[order[indices]]
+    losses = F.softplus(hard - float(logit_margin)).masked_fill(rank >= counts[:, None], 0)
+    return (losses.sum(1) / counts.clamp_max(k)).mean()
 
 
 class EventFocalDiceLoss(nn.Module):
@@ -248,9 +202,7 @@ class EventFocalDiceLoss(nn.Module):
             or not isinstance(false_alarm_topk_per_frame, int)
             or false_alarm_topk_per_frame <= 0
         ):
-            raise ValueError(
-                "false_alarm_topk_per_frame must be a positive integer"
-            )
+            raise ValueError("false_alarm_topk_per_frame must be a positive integer")
         self.focal_alpha = float(focal_alpha)
         self.focal_gamma = float(focal_gamma)
         self.lambda_dice = float(lambda_dice)
@@ -284,9 +236,7 @@ class EventFocalDiceLoss(nn.Module):
         dice = binary_dice_loss(logits, targets, batch_indices)
         if self.lambda_object_frame:
             if object_ids is None or timestamps_ms is None:
-                raise ValueError(
-                    "object ids and timestamps are required for object-frame loss"
-                )
+                raise ValueError("object ids and timestamps are required for object-frame loss")
             object_frame = object_frame_recall_loss(
                 logits,
                 targets,
@@ -341,6 +291,5 @@ __all__ = [
     "binary_dice_loss",
     "binary_focal_loss",
     "false_alarm_pixel_loss",
-    "frame_cell_objectness_loss",
     "object_frame_recall_loss",
 ]

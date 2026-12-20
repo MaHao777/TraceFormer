@@ -1,4 +1,5 @@
-"""S1 与论文消融共用的原始联合训练循环、损失和选模逻辑。"""
+"""C101 训练、断点恢复与验证集选模。"""
+
 from __future__ import annotations
 
 import json
@@ -16,21 +17,25 @@ import torch
 import yaml
 from torch.nn.utils import clip_grad_norm_
 
-from traceformer.config import TraceFormerConfig, normalize_model_config
+from traceformer.config import (
+    CHECKPOINT_REFINEMENT,
+    TraceFormerConfig,
+    normalize_model_config,
+    normalize_training_config,
+)
 from traceformer.data import LoadedEventSequence, NPZEventDataset
 from traceformer.models import TraceFormer
 from traceformer.variants import PaperSpec as AblationSpec
-from traceformer.variants import build_model, execution_contract
+from traceformer.variants import build_model
 
-from .losses import EventFocalDiceLoss, frame_cell_objectness_loss
-from .lr_schedules import LearningRateController
+from .losses import EventFocalDiceLoss
 from .metrics import EventMetricAccumulator, EVUAVMetricAccumulator, competition_metrics
 from .runtime import prepare_device
 from .sampling import sample_event_indices
 
 CHECKPOINT_SCHEMA_VERSION = 8
 TRAINING_STATE_SCHEMA_VERSION = 4
-REFINEMENT_MODEL_FIELDS = ("context_dim", "scales")
+
 
 def _file_sha256(path: Path) -> str:
     """分块计算检查点哈希，避免一次性读入大文件。"""
@@ -42,14 +47,8 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _config_subset(value: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
-    """只提取决定固定模型推理行为的配置字段。"""
-
-    return {name: value.get(name) for name in fields}
-
-
 def _fixed_model_config(value: Any) -> dict[str, Any] | None:
-    """校验唯一三锥架构，并规范化已训练权重的结构元数据。"""
+    """校验模型架构，并规范化已训练权重的结构元数据。"""
 
     if not isinstance(value, dict):
         return None
@@ -68,11 +67,7 @@ def _trainable_parameters(model: torch.nn.Module) -> list[torch.nn.Parameter]:
 
 
 def _dataset(config: TraceFormerConfig, split: str) -> NPZEventDataset:
-    limit = (
-        config.training.max_train_files
-        if split == "train"
-        else config.training.max_val_files
-    )
+    limit = config.training.max_train_files if split == "train" else config.training.max_val_files
     return NPZEventDataset(
         Path(config.dataset.root) / split,
         width=config.resolution.width,
@@ -108,8 +103,8 @@ def _validate_checkpoint_contract(
         raise ValueError("checkpoint ablation contract does not match")
     if checkpoint.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
         raise ValueError("unsupported checkpoint schema version")
-    if _fixed_model_config(checkpoint.get("model_config")) != _serializable(
-        asdict(config.model)
+    if _fixed_model_config(checkpoint.get("model_config")) != _fixed_model_config(
+        _serializable(asdict(config.model))
     ):
         raise ValueError("checkpoint model configuration does not match the supplied config")
     if checkpoint.get("resolution") != _serializable(asdict(config.resolution)):
@@ -118,24 +113,34 @@ def _validate_checkpoint_contract(
     if checkpoint.get("duration_ms") != config.dataset.duration_ms:
         raise ValueError("checkpoint time normalization differs")
     checkpoint_refinement = checkpoint.get("frame_refinement_config")
-    expected_refinement = _serializable(asdict(config.frame_refinement))
-    if not isinstance(checkpoint_refinement, dict) or _config_subset(
-        checkpoint_refinement, REFINEMENT_MODEL_FIELDS
-    ) != _config_subset(expected_refinement, REFINEMENT_MODEL_FIELDS):
+    if not isinstance(checkpoint_refinement, dict) or any(
+        checkpoint_refinement.get(k) != CHECKPOINT_REFINEMENT[k] for k in ("context_dim", "scales")
+    ):
         raise ValueError("checkpoint refinement model configuration does not match")
 
 
 def _write_json(path: Path, payload: Any) -> None:
-    _atomic_write_text(
-        path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    )
+    _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def _replace_output(temporary: Path, path: Path) -> None:
+    # Windows 读取日志时可能短暂占用目标文件，等待释放后仍用原子替换。
+    for delay in (0.05, 0.1, 0.2, 0.4, 0.8, 1.6):
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(delay)
+    temporary.replace(path)
 
 
 def _atomic_write_text(path: Path, contents: str) -> None:
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     try:
         temporary.write_text(contents, encoding="utf-8")
-        temporary.replace(path)
+        _replace_output(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -144,7 +149,7 @@ def _atomic_torch_save(payload: Any, path: Path) -> None:
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     try:
         torch.save(payload, temporary)
-        temporary.replace(path)
+        _replace_output(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -209,8 +214,7 @@ def _select_competition_threshold(
         best_score = float(best_metrics["competition"]["score"])
         if score > best_score or (
             score == best_score
-            and abs(candidate - fallback)
-            < abs(float(best_metrics["threshold"]) - fallback)
+            and abs(candidate - fallback) < abs(float(best_metrics["threshold"]) - fallback)
         ):
             best_metrics = metrics
 
@@ -229,32 +233,13 @@ def _select_competition_threshold(
     return best_metrics
 
 
-def _amp_is_enabled(requested: bool, device: torch.device) -> bool:
-    return bool(requested and device.type == "cuda")
-
-
-def _autocast_dtype(name: str) -> torch.dtype:
-    if name == "float16":
-        return torch.float16
-    if name == "bfloat16":
-        return torch.bfloat16
-    raise ValueError("mixed precision dtype must be 'float16' or 'bfloat16'")
-
-
-def _grad_scaler_is_enabled(amp_enabled: bool, dtype: torch.dtype) -> bool:
-    return bool(amp_enabled and dtype == torch.float16)
-
-
 def _dense_sequence_loss_weight(
     events: torch.Tensor,
     labels: torch.Tensor,
     config: TraceFormerConfig,
 ) -> float:
     training = config.training
-    if (
-        len(events) < training.dense_sequence_event_threshold
-        or training.dense_sequence_weight <= 1
-    ):
+    if len(events) < training.dense_sequence_event_threshold or training.dense_sequence_weight <= 1:
         return 1.0
     background = labels <= 0.5
     if not bool(background.any()):
@@ -267,23 +252,81 @@ def _dense_sequence_loss_weight(
     return 1.0
 
 
-def _event_refinement_loss(
-    output: dict[str, Any],
-    labels: torch.Tensor,
-    criterion: EventFocalDiceLoss,
-    config: TraceFormerConfig,
-) -> torch.Tensor:
-    """对精修头的 8x8x50 ms 主尺度计算 cell 对象损失。"""
-
-    if output["event_refinement_cell_logits"].numel() == 0:
-        return output["event_refinement_cell_logits"].sum() * 0.0
-    return frame_cell_objectness_loss(
-        output["event_refinement_cell_logits"],
-        output["event_refinement_event_cell_indices"],
-        labels,
-        alpha=criterion.focal_alpha,
-        gamma=criterion.focal_gamma,
+def _build_criterion(config):
+    return EventFocalDiceLoss(
+        focal_alpha=config.loss.focal_alpha,
+        focal_gamma=config.loss.focal_gamma,
+        lambda_dice=config.loss.lambda_dice,
+        lambda_object_frame=config.loss.lambda_object_frame,
+        object_frame_logit_margin=config.loss.object_frame_logit_margin,
+        lambda_false_alarm=config.loss.lambda_false_alarm,
+        false_alarm_logit_margin=config.loss.false_alarm_logit_margin,
+        false_alarm_topk_per_frame=config.loss.false_alarm_topk_per_frame,
     )
+
+
+def _mix_scenes(left, right, cut):
+    # 两个片段使用相同坐标系，沿固定竖线拼接，避免同名目标被合并。
+    a = left.events[:, 0] < cut
+    b = right.events[:, 0] >= cut
+    if not a.any() or not b.any():
+        return left
+    ids = right.object_ids[b].clone()
+    positive = right.labels[b] > 0.5
+    if positive.any():
+        ids[positive] += left.object_ids.max() + 1 - ids[positive].min()
+    stamps = torch.cat((left.timestamps_ms[a], right.timestamps_ms[b]))
+    order = stamps.argsort(stable=True)
+    return LoadedEventSequence(
+        torch.cat((left.events[a], right.events[b]))[order],
+        torch.cat((left.labels[a], right.labels[b]))[order],
+        torch.cat((left.object_ids[a], ids))[order],
+        stamps[order],
+        left.source_path,
+    )
+
+
+def _shift_time(sequence, duration, offset, scale=1.0):
+    # 同步平移事件特征和监督时间戳，防止跨越序列端点。
+    stamps = sequence.timestamps_ms * scale + offset
+    keep = (stamps >= 0) & (stamps <= duration)
+    if not keep.any():
+        return sequence
+    events = sequence.events[keep]
+    events[:, 2] = stamps[keep] / duration
+    return LoadedEventSequence(
+        events, sequence.labels[keep], sequence.object_ids[keep], stamps[keep], sequence.source_path
+    )
+
+
+def _sequence_losses(
+    logits, criterion, config, events, labels, object_ids, timestamps_ms, batch_indices, generator
+):
+    # 训练与验证共用采样和损失，虚警项始终读取整段事件。
+    query_indices = sample_event_indices(
+        labels,
+        logits=logits,
+        background_ratio=config.training.background_ratio,
+        hard_negative_fraction=config.training.hard_negative_fraction,
+        generator=generator,
+        max_background_without_positive=config.training.max_background_without_positive,
+    )
+    losses = criterion(
+        logits[query_indices],
+        labels[query_indices],
+        batch_indices[query_indices],
+        object_ids=object_ids[query_indices],
+        timestamps_ms=timestamps_ms[query_indices],
+        frame_ms=config.evaluation.frame_ms,
+        full_logits=logits,
+        full_targets=labels,
+        full_batch_indices=batch_indices,
+        full_timestamps_ms=timestamps_ms,
+        full_coordinates=events[:, :2],
+    )
+    sequence_weight = _dense_sequence_loss_weight(events, labels, config)
+    losses["total"] = losses["total"] * sequence_weight
+    return losses, sequence_weight, len(query_indices)
 
 
 @torch.no_grad()
@@ -306,62 +349,30 @@ def evaluate_model(
             "dice": 0.0,
             "object_frame": 0.0,
             "false_alarm": 0.0,
-            "event_refinement": 0.0,
         }
         if criterion is not None
         else None
     )
-    validation_generator = torch.Generator(device=device.type).manual_seed(
-        config.training.seed
-    )
+    validation_generator = torch.Generator(device=device.type).manual_seed(config.training.seed)
     for index in range(len(dataset)):
         sequence = dataset[index]
         events = sequence.events.to(device)
         labels = sequence.labels.to(device)
         object_ids = sequence.object_ids.to(device)
         timestamps_ms = sequence.timestamps_ms.to(device)
-        batch_indices = torch.zeros(
-            len(events), dtype=torch.long, device=device
-        )
+        batch_indices = torch.zeros(len(events), dtype=torch.long, device=device)
         output = model(events, batch_indices)
         if criterion is not None and loss_totals is not None:
-            query_indices = sample_event_indices(
-                labels,
-                logits=output["event_logits"],
-                background_ratio=config.training.background_ratio,
-                hard_negative_fraction=config.training.hard_negative_fraction,
-                generator=validation_generator,
-                max_background_without_positive=(
-                    config.training.max_background_without_positive
-                ),
-            )
-            losses = criterion(
-                output["event_logits"][query_indices],
-                labels[query_indices],
-                batch_indices[query_indices],
-                object_ids=object_ids[query_indices],
-                timestamps_ms=timestamps_ms[query_indices],
-                frame_ms=config.evaluation.frame_ms,
-                full_logits=output["event_logits"],
-                full_targets=labels,
-                full_batch_indices=batch_indices,
-                full_timestamps_ms=timestamps_ms,
-                full_coordinates=events[:, :2],
-            )
-            refinement_loss = _event_refinement_loss(
-                output,
-                labels,
+            losses, _, _ = _sequence_losses(
+                output["event_logits"],
                 criterion,
                 config,
-            )
-            losses["event_refinement"] = refinement_loss
-            losses["total"] = (
-                losses["total"]
-                + config.frame_refinement.loss_weight * refinement_loss
-            ) * _dense_sequence_loss_weight(
                 events,
                 labels,
-                config,
+                object_ids,
+                timestamps_ms,
+                batch_indices,
+                validation_generator,
             )
             for name in loss_totals:
                 loss_totals[name] += float(losses[name].detach().item())
@@ -374,9 +385,7 @@ def evaluate_model(
                 flush=True,
             )
     threshold = (
-        float(threshold_override)
-        if threshold_override is not None
-        else config.inference.sigmoid_threshold
+        float(threshold_override) if threshold_override is not None else config.inference.sigmoid_threshold
     )
     if threshold_override is None and config.evaluation.optimize_threshold:
         result = _select_competition_threshold(
@@ -388,9 +397,7 @@ def evaluate_model(
     else:
         result = _metrics_at_threshold(sequence_results, config, threshold)
     if loss_totals is not None:
-        result["loss"] = {
-            name: total / len(dataset) for name, total in loss_totals.items()
-        }
+        result["loss"] = {name: total / len(dataset) for name, total in loss_totals.items()}
     return result
 
 
@@ -441,8 +448,7 @@ def _metrics_markdown(metrics: dict[str, Any]) -> str:
             "",
             f"- Object Pd: `{official['pd']:.8f}`",
             f"- Spatial-component Fa: `{official['fa']:.10f}`",
-            f"- Detected/object instances: "
-            f"`{official['detected_objects']}/{official['object_instances']}`",
+            f"- Detected/object instances: `{official['detected_objects']}/{official['object_instances']}`",
             f"- False components / equivalent frames: "
             f"`{official['false_components']}/{official['frame_count']}`",
             "",
@@ -489,17 +495,19 @@ def _manifest_identity_digest(manifest: dict[str, Any]) -> str:
             for item in manifest["files"]
         ],
     }
-    encoded = json.dumps(
-        identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
+    encoded = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return sha256(encoded).hexdigest()
 
 
 def _branch_contract(configuration: dict[str, Any]) -> dict[str, Any]:
     """Return fields that must remain identical across an exact-state branch."""
     contract = json.loads(json.dumps(configuration))
+    # 发布编号只用于选择结构，恢复时单独校验实际结构与几何参数。
+    contract.pop("profile", None)
+    contract.setdefault("frame_refinement", CHECKPOINT_REFINEMENT)
     contract["model"] = normalize_model_config(contract["model"])
-    training = contract["training"]
+    contract["loss"].setdefault("remote_negative_weight", 1.0)
+    training = contract["training"] = normalize_training_config(contract["training"])
     for name in ("device", "output_root"):
         training.pop(name, None)
     contract["dataset"].pop("root", None)
@@ -518,17 +526,10 @@ def _restore_rng_state(
     torch.set_rng_state(state["torch_rng_state"].to(device="cpu", dtype=torch.uint8))
     if torch_device.type == "cuda" and state.get("cuda_rng_state") is not None:
         torch.cuda.set_rng_state_all(
-            [
-                value.to(device="cpu", dtype=torch.uint8)
-                for value in state["cuda_rng_state"]
-            ]
+            [value.to(device="cpu", dtype=torch.uint8) for value in state["cuda_rng_state"]]
         )
-    order_generator.set_state(
-        state["order_generator_state"].to(device="cpu", dtype=torch.uint8)
-    )
-    sampling_generator.set_state(
-        state["sampling_generator_state"].to(device="cpu", dtype=torch.uint8)
-    )
+    order_generator.set_state(state["order_generator_state"].to(device="cpu", dtype=torch.uint8))
+    sampling_generator.set_state(state["sampling_generator_state"].to(device="cpu", dtype=torch.uint8))
 
 
 def _training_state_payload(
@@ -537,7 +538,6 @@ def _training_state_payload(
     manifest_digest: str,
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
-    controller: LearningRateController,
     epoch: int,
     history: list[dict[str, Any]],
     best_score: float,
@@ -548,7 +548,6 @@ def _training_state_payload(
     torch_device: torch.device,
 ) -> dict[str, Any]:
     return {
-        "execution_chunks": execution_contract(),
         "training_state_schema_version": TRAINING_STATE_SCHEMA_VERSION,
         "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION,
         "branch_contract": _branch_contract(config),
@@ -556,7 +555,6 @@ def _training_state_payload(
         "source_schedule": config["training"]["lr_schedule"],
         "model_state": model.state_dict(),
         "optimizer_state": optimizer.state_dict(),
-        "controller_state": controller.state_dict(),
         "epoch": epoch,
         "history": history,
         "best_score": best_score,
@@ -565,9 +563,7 @@ def _training_state_payload(
         "python_rng_state": random.getstate(),
         "numpy_rng_state": np.random.get_state(),
         "torch_rng_state": torch.get_rng_state(),
-        "cuda_rng_state": (
-            torch.cuda.get_rng_state_all() if torch_device.type == "cuda" else None
-        ),
+        "cuda_rng_state": (torch.cuda.get_rng_state_all() if torch_device.type == "cuda" else None),
         "order_generator_state": order_generator.get_state(),
         "sampling_generator_state": sampling_generator.get_state(),
     }
@@ -577,9 +573,7 @@ def _parameter_snapshot(model: torch.nn.Module) -> list[torch.Tensor]:
     return [parameter.detach().clone() for parameter in model.parameters()]
 
 
-def _relative_parameter_displacement(
-    model: torch.nn.Module, before: list[torch.Tensor]
-) -> float:
+def _relative_parameter_displacement(model: torch.nn.Module, before: list[torch.Tensor]) -> float:
     difference = 0.0
     baseline = 0.0
     for parameter, original in zip(model.parameters(), before, strict=True):
@@ -600,8 +594,8 @@ def _run_training_impl(
     ablation: AblationSpec | None = None,
 ) -> dict[str, Any]:
     config.validate()
-    if ablation is not None:
-        ablation.validate_stage(config.training.stage)
+    if ablation is None:
+        ablation = AblationSpec(config.default_variant)
     device_name = device or config.training.device
     runtime = prepare_device(device_name, num_threads=config.training.num_threads)
     torch_device = runtime.device
@@ -621,54 +615,28 @@ def _run_training_impl(
     manifest_digest = _manifest_identity_digest(manifest)
     validation_manifest = {
         "schema": manifest["schema"],
-        "files": [
-            item
-            for item in manifest["files"]
-            if item["split"] == validation_dataset.root.name
-        ],
+        "files": [item for item in manifest["files"] if item["split"] == validation_dataset.root.name],
     }
     validation_manifest_digest = _manifest_identity_digest(validation_manifest)
     _write_json(run_dir / "dataset_manifest.json", manifest)
-    if ablation is not None:
-        _write_json(run_dir / "ablation.json", ablation.to_dict())
+    _write_json(run_dir / "ablation.json", ablation.to_dict())
     model = build_model(config, ablation=ablation).to(torch_device)
     initialization: dict[str, Any] | None = None
-    model.configure_training_stage("full")
-    criterion = EventFocalDiceLoss(
-        focal_alpha=config.loss.focal_alpha,
-        focal_gamma=config.loss.focal_gamma,
-        lambda_dice=config.loss.lambda_dice,
-        lambda_object_frame=config.loss.lambda_object_frame,
-        object_frame_logit_margin=config.loss.object_frame_logit_margin,
-        lambda_false_alarm=config.loss.lambda_false_alarm,
-        false_alarm_logit_margin=config.loss.false_alarm_logit_margin,
-        false_alarm_topk_per_frame=config.loss.false_alarm_topk_per_frame,
-    )
+    criterion = _build_criterion(config)
     optimizer = torch.optim.AdamW(
         _trainable_parameters(model),
         lr=config.training.learning_rate,
         weight_decay=config.training.weight_decay,
     )
-    controller = LearningRateController(config.training)
     order_generator = torch.Generator().manual_seed(config.training.seed)
-    sampling_generator = torch.Generator(device=torch_device.type).manual_seed(
-        config.training.seed
-    )
-    amp_enabled = _amp_is_enabled(config.training.mixed_precision, torch_device)
-    amp_dtype = _autocast_dtype(config.training.mixed_precision_dtype)
-    scaler_enabled = _grad_scaler_is_enabled(amp_enabled, amp_dtype)
-    scaler = torch.amp.GradScaler("cuda", enabled=scaler_enabled)
+    sampling_generator = torch.Generator(device=torch_device.type).manual_seed(config.training.seed)
     history: list[dict[str, Any]] = []
     best_score = -1.0
     best_metrics: dict[str, Any] | None = None
     best_checkpoint: dict[str, Any] | None = None
     start_epoch = 0
     if resume_state_path is not None:
-        state = torch.load(
-            Path(resume_state_path), map_location=torch_device, weights_only=False
-        )
-        if state.get("execution_chunks") != execution_contract():
-            raise ValueError("training execution chunk settings changed")
+        state = torch.load(Path(resume_state_path), map_location=torch_device, weights_only=False)
         if state.get("training_state_schema_version") != TRAINING_STATE_SCHEMA_VERSION:
             raise ValueError("unsupported training state schema version")
         if _branch_contract(state["branch_contract"]) != _branch_contract(configuration):
@@ -684,12 +652,8 @@ def _run_training_impl(
         best_metrics = dict(state["best_metrics"])
         best_checkpoint = dict(state["best_checkpoint"])
         start_epoch = int(state["epoch"])
-        if start_epoch > config.training.epochs or (
-            start_epoch == config.training.epochs and ablation is None
-        ):
-            raise ValueError("training state epoch must be less than configured epochs")
-        if state.get("source_schedule") == config.training.lr_schedule:
-            controller.load_state_dict(state["controller_state"])
+        if start_epoch > config.training.epochs:
+            raise ValueError("training state epoch exceeds configured epochs")
         _restore_rng_state(
             state,
             torch_device=torch_device,
@@ -699,8 +663,7 @@ def _run_training_impl(
         _atomic_torch_save(best_checkpoint, run_dir / "best.pt")
         _write_json(run_dir / "metrics.json", best_metrics)
         _atomic_write_text(run_dir / "metrics.md", _metrics_markdown(best_metrics))
-        if ablation is not None:
-            _write_json(run_dir / "history.json", history)
+        _write_json(run_dir / "history.json", history)
 
     print(
         f"TraceFormer training on {torch_device.type}: {len(train_dataset)} train files, "
@@ -709,7 +672,11 @@ def _run_training_impl(
     )
     for epoch in range(start_epoch, config.training.epochs):
         epoch_number = epoch + 1
-        learning_rate = controller.rate_for_epoch(epoch_number)
+        # 沿用发布版余弦退火，首轮使用峰值学习率。
+        peak = config.training.learning_rate
+        minimum = peak * config.training.min_learning_rate_ratio
+        progress_ratio = epoch / config.training.epochs
+        learning_rate = minimum + (peak - minimum) * (1 + math.cos(math.pi * progress_ratio)) / 2
         for parameter_group in optimizer.param_groups:
             parameter_group["lr"] = learning_rate
         model.train()
@@ -719,103 +686,55 @@ def _run_training_impl(
             "dice": 0.0,
             "object_frame": 0.0,
             "false_alarm": 0.0,
-            "event_refinement": 0.0,
         }
         epoch_started = time.perf_counter()
         epoch_parameters = _parameter_snapshot(model)
         gradient_norms: list[float] = []
-        order = torch.randperm(
-            len(train_dataset), generator=order_generator
-        ).tolist()
+        order = torch.randperm(len(train_dataset), generator=order_generator).tolist()
         for step, dataset_index in enumerate(order):
             sequence = train_dataset[dataset_index]
+            # 最后几轮关闭场景拼接，恢复真实的全局噪声分布。
+            mix = config.training.scene_mix_probability
+            if mix and len(order) > 1 and random.random() < mix:
+                other = (dataset_index + random.randrange(1, len(order))) % len(order)
+                width = config.resolution.width
+                sequence = _mix_scenes(
+                    sequence, train_dataset[other], random.randint(width // 4, 3 * width // 4)
+                )
+            spread = config.training.time_scale_range
+            if spread and random.random() < 0.5:
+                duration = config.dataset.duration_ms
+                # 固定随机锚点，时间变换对前景和背景完全一致。
+                scale = 1 + random.uniform(-spread, spread)
+                offset = (1 - scale) * random.uniform(0, duration)
+                sequence = _shift_time(sequence, duration, offset, scale)
             events = sequence.events.to(torch_device)
             labels = sequence.labels.to(torch_device)
             object_ids = sequence.object_ids.to(torch_device)
             timestamps_ms = sequence.timestamps_ms.to(torch_device)
-            batch_indices = torch.zeros(
-                len(events), dtype=torch.long, device=torch_device
-            )
+            batch_indices = torch.zeros(len(events), dtype=torch.long, device=torch_device)
             optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(
-                device_type=torch_device.type,
-                dtype=amp_dtype,
-                enabled=amp_enabled,
-            ):
-                output = model(events, batch_indices)
-                query_indices = sample_event_indices(
-                    labels,
-                    logits=output["event_logits"],
-                    background_ratio=config.training.background_ratio,
-                    hard_negative_fraction=(
-                        config.training.hard_negative_fraction
-                    ),
-                    generator=sampling_generator,
-                    max_background_without_positive=(
-                        config.training.max_background_without_positive
-                    ),
-                )
-                full_losses = criterion(
-                    output["event_logits"][query_indices],
-                    labels[query_indices],
-                    batch_indices[query_indices],
-                    object_ids=object_ids[query_indices],
-                    timestamps_ms=timestamps_ms[query_indices],
-                    frame_ms=config.evaluation.frame_ms,
-                    full_logits=output["event_logits"],
-                    full_targets=labels,
-                    full_batch_indices=batch_indices,
-                    full_timestamps_ms=timestamps_ms,
-                    full_coordinates=events[:, :2],
-                )
-                refinement_loss = _event_refinement_loss(
-                    output,
-                    labels,
-                    criterion,
-                    config,
-                )
-                sequence_weight = _dense_sequence_loss_weight(
-                    events,
-                    labels,
-                    config,
-                )
-                combined_total = (
-                    full_losses["total"]
-                    + config.frame_refinement.loss_weight * refinement_loss
-                ) * sequence_weight
-                losses = dict(full_losses)
-                losses["total"] = combined_total
-                losses["event_refinement"] = refinement_loss
+            logits = model(events, batch_indices)["event_logits"]
+            losses, sequence_weight, query_count = _sequence_losses(
+                logits,
+                criterion,
+                config,
+                events,
+                labels,
+                object_ids,
+                timestamps_ms,
+                batch_indices,
+                sampling_generator,
+            )
             if not torch.isfinite(losses["total"]):
-                raise RuntimeError(
-                    f"non-finite training loss at epoch {epoch_number}, step {step + 1}"
-                )
+                raise RuntimeError(f"non-finite training loss at epoch {epoch_number}, step {step + 1}")
             # 空事件样本可能没有可训练路径；其余样本正常反向。
-            has_trainable_path = losses["total"].requires_grad
-            if amp_enabled and has_trainable_path:
-                scaler.scale(losses["total"]).backward()
-                scaler.unscale_(optimizer)
-                gradient_norm = clip_grad_norm_(
-                    model.parameters(), config.training.gradient_clip_norm
-                )
-                if not torch.isfinite(gradient_norm):
-                    raise RuntimeError(
-                        f"non-finite gradient norm at epoch {epoch_number}, step {step + 1}"
-                    )
-                gradient_norms.append(float(gradient_norm.item()))
-                scaler.step(optimizer)
-                scaler.update()
-            elif has_trainable_path:
-                losses["total"].backward()
-                gradient_norm = clip_grad_norm_(
-                    model.parameters(), config.training.gradient_clip_norm
-                )
-                if not torch.isfinite(gradient_norm):
-                    raise RuntimeError(
-                        f"non-finite gradient norm at epoch {epoch_number}, step {step + 1}"
-                    )
-                gradient_norms.append(float(gradient_norm.item()))
-                optimizer.step()
+            losses["total"].backward()
+            gradient_norm = clip_grad_norm_(model.parameters(), config.training.gradient_clip_norm)
+            if not torch.isfinite(gradient_norm):
+                raise RuntimeError(f"non-finite gradient norm at epoch {epoch_number}, step {step + 1}")
+            gradient_norms.append(float(gradient_norm.item()))
+            optimizer.step()
             for name in totals:
                 totals[name] += float(losses[name].detach().item())
             if progress:
@@ -824,7 +743,7 @@ def _run_training_impl(
                     f"train {step + 1:03d}/{len(order):03d} "
                     f"loss={losses['total'].item():.5f} "
                     f"weight={sequence_weight:.2f} "
-                    f"queries={len(query_indices):,}/{sequence.length:,}",
+                    f"queries={query_count:,}/{sequence.length:,}",
                     flush=True,
                 )
 
@@ -849,15 +768,10 @@ def _run_training_impl(
             "gradient_norm_p95": float(sorted_gradient_norms[p95_index]),
             "gradient_norm_max": float(max(gradient_norms)),
             "gradient_clipped_fraction": float(
-                sum(
-                    value > config.training.gradient_clip_norm
-                    for value in gradient_norms
-                )
+                sum(value > config.training.gradient_clip_norm for value in gradient_norms)
                 / len(gradient_norms)
             ),
-            "relative_parameter_displacement": _relative_parameter_displacement(
-                model, epoch_parameters
-            ),
+            "relative_parameter_displacement": _relative_parameter_displacement(model, epoch_parameters),
             "optimizer_steps": len(gradient_norms),
             "nonfinite_steps": 0,
             "elapsed_seconds": float(time.perf_counter() - epoch_started),
@@ -866,7 +780,7 @@ def _run_training_impl(
             "epoch": epoch + 1,
             "learning_rate": learning_rate,
             "learning_rate_schedule": config.training.lr_schedule,
-            "learning_phase": controller.phase(epoch_number),
+            "learning_phase": "fine",
             "optimization": optimization,
             "train_loss": totals,
             "validation_loss": validation_loss,
@@ -890,18 +804,15 @@ def _run_training_impl(
             best_metrics = metrics
             best_checkpoint = {
                 "schema_version": CHECKPOINT_SCHEMA_VERSION,
-                "model_state": {
-                    name: value.detach().clone()
-                    for name, value in model.state_dict().items()
-                },
+                "model_state": {name: value.detach().clone() for name, value in model.state_dict().items()},
                 "epoch": epoch + 1,
                 "decision_threshold": float(metrics["threshold"]),
                 "model_config": configuration["model"],
-                "frame_refinement_config": configuration["frame_refinement"],
+                "frame_refinement_config": CHECKPOINT_REFINEMENT,
                 "resolution": configuration["resolution"],
                 "validation_manifest_sha256": validation_manifest_digest,
                 "full_initialization": initialization,
-                "ablation": ablation.to_dict() if ablation is not None else None,
+                "ablation": ablation.to_dict(),
                 "training_seed": config.training.seed,
                 "training_stage": config.training.stage,
                 "duration_ms": config.dataset.duration_ms,
@@ -909,10 +820,7 @@ def _run_training_impl(
             }
             _atomic_torch_save(best_checkpoint, run_dir / "best.pt")
             _write_json(run_dir / "metrics.json", best_metrics)
-            _atomic_write_text(
-                run_dir / "metrics.md", _metrics_markdown(best_metrics)
-            )
-        controller.update(score, epoch=epoch_number)
+            _atomic_write_text(run_dir / "metrics.md", _metrics_markdown(best_metrics))
         state_interval = config.training.save_training_state_interval
         if state_interval:
             assert best_metrics is not None
@@ -922,7 +830,6 @@ def _run_training_impl(
                 manifest_digest=manifest_digest,
                 model=model,
                 optimizer=optimizer,
-                controller=controller,
                 epoch=epoch_number,
                 history=history,
                 best_score=best_score,
@@ -936,9 +843,7 @@ def _run_training_impl(
             if epoch_number % state_interval == 0:
                 state_dir = run_dir / "training_states"
                 state_dir.mkdir(exist_ok=True)
-                _atomic_torch_save(
-                    training_state, state_dir / f"epoch_{epoch_number:03d}.pt"
-                )
+                _atomic_torch_save(training_state, state_dir / f"epoch_{epoch_number:03d}.pt")
 
     if best_metrics is None:
         raise RuntimeError("training completed without validation metrics")
@@ -946,11 +851,9 @@ def _run_training_impl(
         "run_dir": str(run_dir.resolve()),
         "device": torch_device.type,
         "epochs": config.training.epochs,
-        "mixed_precision": amp_enabled,
-        "mixed_precision_dtype": (
-            config.training.mixed_precision_dtype if amp_enabled else None
-        ),
-        "gradient_scaling": scaler_enabled,
+        "mixed_precision": False,
+        "mixed_precision_dtype": None,
+        "gradient_scaling": False,
         "training_stage": config.training.stage,
         "runtime": runtime.metadata,
         "parameter_count": sum(parameter.numel() for parameter in model.parameters()),
@@ -962,9 +865,7 @@ def _run_training_impl(
         "best_iou": float(best_metrics["competition"]["iou"]),
         "metrics": best_metrics,
         "resumed_from_training_state": (
-            str(Path(resume_state_path).resolve())
-            if resume_state_path is not None
-            else None
+            str(Path(resume_state_path).resolve()) if resume_state_path is not None else None
         ),
     }
     _write_json(run_dir / "summary.json", summary)

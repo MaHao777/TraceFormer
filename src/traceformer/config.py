@@ -24,8 +24,13 @@ class ConeWindowConfig:
 
 
 DEFAULT_CONE_WINDOWS = (
-    ConeWindowConfig(8, 2), ConeWindowConfig(4, 4), ConeWindowConfig(2, 8),
+    ConeWindowConfig(8, 2),
+    ConeWindowConfig(4, 4),
+    ConeWindowConfig(2, 8),
 )
+# 发布编号与历史权重中的结构编号分开，原始 checkpoint 无需改写。
+CHECKPOINT_VARIANT = "C80"
+DEFAULT_CONFIG = Path("configs/c101.yaml")
 
 
 @dataclass(frozen=True)
@@ -65,23 +70,20 @@ class TrainingConfig:
     seed: int = 37
     background_ratio: int = 10
     hard_negative_fraction: float = 0.0
+    # 训练时围绕随机时刻伸缩时间轴，默认不启用。
+    time_scale_range: float = 0.0
+    scene_mix_probability: float = 0.0
     max_background_without_positive: int = 4096
     dense_sequence_event_threshold: int = 300000
     dense_sequence_background_polarity_max: float = 0.65
     dense_sequence_weight: float = 1.0
     min_learning_rate_ratio: float = 1.0
     lr_schedule: str = "legacy_cosine"
-    fast_learning_epochs: int = 0
-    fixed_learning_rate_ratio: float = 0.2
-    plateau_factor: float = 0.5
-    plateau_patience: int = 2
-    plateau_min_delta: float = 0.001
     save_training_state_interval: int = 0
     num_threads: int = 14
     output_root: str | Path = "outputs"
     gradient_clip_norm: float = 1.0
     mixed_precision: bool = False
-    mixed_precision_dtype: str = "float16"
     max_train_files: int | None = None
     max_val_files: int | None = None
 
@@ -96,31 +98,18 @@ class LossConfig:
     lambda_false_alarm: float = 0.0
     false_alarm_logit_margin: float = 0.0
     false_alarm_topk_per_frame: int = 32
+    remote_negative_weight: float = 1.0
 
 
-@dataclass(frozen=True)
-class RefinementScaleConfig:
-    """事件精修头的一个稀疏时空聚合尺度。"""
-
-    spatial_block_size_x: int
-    spatial_block_size_y: int
-    frame_ms: float
-
-
-DEFAULT_REFINEMENT_SCALES = (
-    RefinementScaleConfig(2, 2, 10.0),
-    RefinementScaleConfig(4, 4, 25.0),
-    RefinementScaleConfig(8, 8, 50.0),
-)
-
-
-@dataclass(frozen=True)
-class FrameRefinementConfig:
-    """多尺度 cell 上下文和事件级残差精修配置。"""
-
-    context_dim: int = 16
-    scales: tuple[RefinementScaleConfig, ...] = DEFAULT_REFINEMENT_SCALES
-    loss_weight: float = 0.2
+# 发布权重记录的初始化元数据，只用于校验权重和恢复旧断点。
+CHECKPOINT_REFINEMENT = {
+    "context_dim": 16,
+    "scales": [
+        {"spatial_block_size_x": size, "spatial_block_size_y": size, "frame_ms": ms}
+        for size, ms in ((2, 10.0), (4, 25.0), (8, 50.0))
+    ],
+    "loss_weight": 0.2,
+}
 
 
 @dataclass(frozen=True)
@@ -157,26 +146,27 @@ class TraceFormerConfig:
     dataset: DatasetConfig = DatasetConfig()
     training: TrainingConfig = TrainingConfig()
     loss: LossConfig = LossConfig()
-    frame_refinement: FrameRefinementConfig = FrameRefinementConfig()
     evaluation: EvaluationConfig = EvaluationConfig()
+    profile: str = "C101"
 
     @classmethod
     def default(cls) -> "TraceFormerConfig":
-        return cls()
+        return load_config()
+
+    @property
+    def default_variant(self) -> str:
+        return CHECKPOINT_VARIANT
+
+    @property
+    def default_checkpoint(self) -> Path:
+        return Path("weights/c101.pt")
 
     def validate(self) -> "TraceFormerConfig":
+        if self.profile != "C101" or self.model.architecture != "prefix_cone":
+            raise ValueError("C101 requires prefix_cone")
         _positive_integer(self.resolution.width, "resolution width")
         _positive_integer(self.resolution.height, "resolution height")
-        for name in (
-            "spatial_block_size_x",
-            "spatial_block_size_y",
-            "num_time_blocks",
-            "token_dim",
-            "event_embed_dim",
-            "num_pool_queries",
-            "num_layers",
-            "num_heads",
-        ):
+        for name in ("token_dim", "num_layers", "num_heads"):
             _positive_integer(getattr(self.model, name), f"model {name}")
         if self.model.token_dim % self.model.num_heads:
             raise ValueError("token_dim must be divisible by num_heads")
@@ -185,8 +175,14 @@ class TraceFormerConfig:
         dropout = _finite_real(self.model.dropout, "dropout")
         if not 0 <= dropout < 1:
             raise ValueError("dropout must be in [0,1)")
-        if self.model.architecture != "prefix_cone":
-            raise ValueError("unsupported model architecture")
+        for name in (
+            "spatial_block_size_x",
+            "spatial_block_size_y",
+            "num_time_blocks",
+            "event_embed_dim",
+            "num_pool_queries",
+        ):
+            _positive_integer(getattr(self.model, name), f"model {name}")
         if not isinstance(self.model.cone_windows, (tuple, list)) or len(self.model.cone_windows) != 3:
             raise ValueError("cone_windows must contain exactly three windows")
         for window in self.model.cone_windows:
@@ -200,10 +196,8 @@ class TraceFormerConfig:
         _path_value(self.dataset.root, "dataset root")
         if _finite_real(self.dataset.duration_ms, "duration_ms") <= 0:
             raise ValueError("duration_ms must be positive")
-        if self.training.stage not in {"full", "refinement"}:
-            raise ValueError(
-                "training stage must be 'full' or 'refinement'"
-            )
+        if self.training.stage != "full":
+            raise ValueError("C101 requires full training")
         if self.training.device not in {"cpu", "cuda"}:
             raise ValueError("training device must be 'cpu' or 'cuda'")
         _positive_integer(self.training.epochs, "epochs")
@@ -238,9 +232,7 @@ class TraceFormerConfig:
             "dense_sequence_background_polarity_max",
         )
         if not 0.5 <= polarity_max <= 1:
-            raise ValueError(
-                "dense_sequence_background_polarity_max must be in [0.5,1]"
-            )
+            raise ValueError("dense_sequence_background_polarity_max must be in [0.5,1]")
         if (
             _finite_real(
                 self.training.dense_sequence_weight,
@@ -255,57 +247,21 @@ class TraceFormerConfig:
         )
         if not 0 <= minimum_lr_ratio <= 1:
             raise ValueError("min_learning_rate_ratio must be in [0,1]")
-        schedules = {
-            "legacy_cosine",
-            "constant",
-            "constant_then_cosine",
-            "constant_then_exponential",
-            "constant_then_fixed",
-            "constant_then_plateau",
-        }
-        if self.training.lr_schedule not in schedules:
-            raise ValueError(
-                "lr_schedule must be one of " + ", ".join(sorted(schedules))
-            )
-        fast_epochs = self.training.fast_learning_epochs
-        if (
-            isinstance(fast_epochs, bool)
-            or not isinstance(fast_epochs, Integral)
-            or fast_epochs < 0
-            or fast_epochs >= self.training.epochs
-        ):
-            raise ValueError("fast_learning_epochs must be in [0, epochs)")
-        fixed_ratio = _finite_real(
-            self.training.fixed_learning_rate_ratio,
-            "fixed_learning_rate_ratio",
-        )
-        if not 0 < fixed_ratio <= 1:
-            raise ValueError("fixed_learning_rate_ratio must be in (0,1]")
-        plateau_factor = _finite_real(
-            self.training.plateau_factor, "plateau_factor"
-        )
-        if not 0 < plateau_factor < 1:
-            raise ValueError("plateau_factor must be in (0,1)")
-        _positive_integer(self.training.plateau_patience, "plateau_patience")
-        if _finite_real(self.training.plateau_min_delta, "plateau_min_delta") < 0:
-            raise ValueError("plateau_min_delta must be non-negative")
+        if self.training.lr_schedule != "legacy_cosine":
+            raise ValueError("C101 requires legacy_cosine")
         state_interval = self.training.save_training_state_interval
-        if (
-            isinstance(state_interval, bool)
-            or not isinstance(state_interval, Integral)
-            or state_interval < 0
-        ):
+        if isinstance(state_interval, bool) or not isinstance(state_interval, Integral) or state_interval < 0:
             raise ValueError("save_training_state_interval must be non-negative")
         _positive_integer(self.training.num_threads, "num_threads")
+        if not 0 <= self.training.time_scale_range < 1:
+            raise ValueError("time_scale_range must be in [0, 1)")
+        if not 0 <= self.training.scene_mix_probability <= 1:
+            raise ValueError("scene_mix_probability must be in [0, 1]")
         _path_value(self.training.output_root, "output_root")
         if _finite_real(self.training.gradient_clip_norm, "gradient_clip_norm") <= 0:
             raise ValueError("gradient_clip_norm must be positive")
-        if not isinstance(self.training.mixed_precision, bool):
-            raise ValueError("mixed_precision must be boolean")
-        if self.training.mixed_precision_dtype not in {"float16", "bfloat16"}:
-            raise ValueError(
-                "mixed_precision_dtype must be 'float16' or 'bfloat16'"
-            )
+        if self.training.mixed_precision is not False:
+            raise ValueError("C101 requires FP32 training")
         for name in ("max_train_files", "max_val_files"):
             value = getattr(self.training, name)
             if value is not None:
@@ -322,6 +278,8 @@ class TraceFormerConfig:
                 raise ValueError(f"loss {name} must be non-negative")
         if _finite_real(self.loss.lambda_dice, "loss lambda_dice") <= 0:
             raise ValueError("loss lambda_dice must be positive")
+        if _finite_real(self.loss.remote_negative_weight, "remote_negative_weight") != 1:
+            raise ValueError("C101 requires remote_negative_weight = 1")
         _positive_integer(
             self.loss.false_alarm_topk_per_frame,
             "loss false_alarm_topk_per_frame",
@@ -334,50 +292,12 @@ class TraceFormerConfig:
             self.loss.false_alarm_logit_margin,
             "loss false_alarm_logit_margin",
         )
-        refinement = self.frame_refinement
-        _positive_integer(refinement.context_dim, "frame refinement context_dim")
-        if not isinstance(refinement.scales, (tuple, list)) or not refinement.scales:
-            raise ValueError("frame refinement scales must not be empty")
-        previous_frame_ms = 0.0
-        for index, scale in enumerate(refinement.scales):
-            if not isinstance(scale, RefinementScaleConfig):
-                raise ValueError(
-                    f"frame refinement scale {index} must be a RefinementScaleConfig"
-                )
-            _positive_integer(
-                scale.spatial_block_size_x,
-                f"frame refinement scale {index} spatial_block_size_x",
-            )
-            _positive_integer(
-                scale.spatial_block_size_y,
-                f"frame refinement scale {index} spatial_block_size_y",
-            )
-            frame_ms = _finite_real(
-                scale.frame_ms,
-                f"frame refinement scale {index} frame_ms",
-            )
-            if frame_ms <= previous_frame_ms:
-                raise ValueError(
-                    "frame refinement scale frame_ms values must be positive and increasing"
-                )
-            previous_frame_ms = frame_ms
-        primary = refinement.scales[-1]
-        if (
-            primary.spatial_block_size_x,
-            primary.spatial_block_size_y,
-            float(primary.frame_ms),
-        ) != (8, 8, 50.0):
-            raise ValueError("frame refinement primary scale must be 8x8x50ms")
-        if _finite_real(refinement.loss_weight, "frame refinement loss_weight") < 0:
-            raise ValueError("frame refinement loss_weight must be non-negative")
         if not isinstance(self.evaluation.optimize_threshold, bool):
             raise ValueError("optimize_threshold must be boolean")
         _positive_integer(self.evaluation.threshold_steps, "threshold_steps")
         if _finite_real(self.evaluation.frame_ms, "frame_ms") <= 0:
             raise ValueError("frame_ms must be positive")
-        fraction = _finite_real(
-            self.evaluation.object_correct_fraction, "object_correct_fraction"
-        )
+        fraction = _finite_real(self.evaluation.object_correct_fraction, "object_correct_fraction")
         if not 0 <= fraction <= 1:
             raise ValueError("object_correct_fraction must be in [0,1]")
         return self
@@ -388,12 +308,40 @@ class TraceFormerConfig:
         if unknown:
             names = ", ".join(sorted(unknown))
             raise ValueError(f"unknown configuration override(s): {names}")
-        resolution = replace(self.resolution, **{key: values[key] for key in ("width", "height") if key in values})
-        inference = replace(self.inference, **{key: values[key] for key in ("sigmoid_threshold",) if key in values})
+        resolution = replace(
+            self.resolution, **{key: values[key] for key in ("width", "height") if key in values}
+        )
+        inference = replace(
+            self.inference, **{key: values[key] for key in ("sigmoid_threshold",) if key in values}
+        )
         return replace(self, resolution=resolution, inference=inference).validate()
 
 
-def load_config(path: Path | str) -> TraceFormerConfig:
+def normalize_training_config(values):
+    # 兼容旧 C101 运行目录的配置和断点，仅忽略未启用的实验选项。
+    defaults = {
+        "spatial_jitter": False,
+        "spatial_flip": False,
+        "time_jitter_ms": 0,
+        "history_loss_weight": 0,
+        "reverse_probability": 0,
+        "reverse_tracks_only": False,
+        "max_event_drop": 0,
+        "clean_epochs": 0,
+        "negative_cell_size": 0,
+        "dense_swap_probability": 0,
+        "trajectory_shift_probability": 0,
+        "fast_learning_epochs": 0,
+        "fixed_learning_rate_ratio": 0.2,
+        "plateau_factor": 0.5,
+        "plateau_patience": 2,
+        "plateau_min_delta": 0.001,
+        "mixed_precision_dtype": "float16",
+    }
+    return {k: v for k, v in values.items() if k not in defaults or v != defaults[k]}
+
+
+def load_config(path: Path | str = DEFAULT_CONFIG) -> TraceFormerConfig:
     """Load YAML and resolve data/output paths relative to the configuration file."""
     config_path = Path(path).resolve()
     try:
@@ -406,6 +354,7 @@ def load_config(path: Path | str) -> TraceFormerConfig:
     if not isinstance(raw, dict):
         raise ValueError("configuration must be a YAML mapping")
     allowed_sections = {
+        "profile",
         "resolution",
         "model",
         "inference",
@@ -428,23 +377,16 @@ def load_config(path: Path | str) -> TraceFormerConfig:
                 ConeWindowConfig(**value) if isinstance(value, dict) else value
                 for value in raw_model["cone_windows"]
             )
-        raw_refinement = dict(raw.get("frame_refinement", {}))
-        if "scales" in raw_refinement:
-            scale_values = raw_refinement["scales"]
-            if not isinstance(scale_values, list):
-                raise ValueError("frame_refinement scales must be a list")
-            raw_refinement["scales"] = tuple(
-                RefinementScaleConfig(**value) if isinstance(value, dict) else value
-                for value in scale_values
-            )
+        if raw.get("frame_refinement", CHECKPOINT_REFINEMENT) != CHECKPOINT_REFINEMENT:
+            raise ValueError("C101 requires the original initialization metadata")
         config = TraceFormerConfig(
+            profile=raw.get("profile", "C101"),
             resolution=ResolutionConfig(**raw.get("resolution", {})),
             model=ModelConfig(**raw_model),
             inference=InferenceConfig(**raw.get("inference", {})),
             dataset=DatasetConfig(**raw.get("dataset", {})),
-            training=TrainingConfig(**raw.get("training", {})),
+            training=TrainingConfig(**normalize_training_config(raw.get("training", {}))),
             loss=LossConfig(**raw.get("loss", {})),
-            frame_refinement=FrameRefinementConfig(**raw_refinement),
             evaluation=EvaluationConfig(**raw.get("evaluation", {})),
         )
     except TypeError as error:
