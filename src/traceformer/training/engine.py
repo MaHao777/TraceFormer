@@ -1,4 +1,4 @@
-"""C101 训练、断点恢复与验证集选模。"""
+"""TraceFormer 训练、断点恢复与验证集选模。"""
 
 from __future__ import annotations
 
@@ -24,9 +24,7 @@ from traceformer.config import (
     normalize_training_config,
 )
 from traceformer.data import LoadedEventSequence, NPZEventDataset
-from traceformer.models import TraceFormer
-from traceformer.variants import PaperSpec as AblationSpec
-from traceformer.variants import build_model
+from traceformer.models import TraceFormer, build_model
 
 from .losses import EventFocalDiceLoss
 from .metrics import EventMetricAccumulator, EVUAVMetricAccumulator, competition_metrics
@@ -92,15 +90,12 @@ def _serializable(value: Any) -> Any:
 def _validate_checkpoint_contract(
     checkpoint: dict[str, Any],
     config: TraceFormerConfig,
-    *,
-    ablation: AblationSpec | None = None,
 ) -> None:
     """统一校验 schema-8 推理与恢复契约。"""
 
-    # 即使张量形状相同，也不能把窗口/单向实验权重当作正式模型加载。
-    expected_ablation = ablation.to_dict() if ablation is not None else None
-    if checkpoint.get("ablation") != expected_ablation:
-        raise ValueError("checkpoint ablation contract does not match")
+    # 同时校验公开模型名和实际网络配置。
+    if checkpoint.get("model_name") != "TraceFormer":
+        raise ValueError("expected a TraceFormer checkpoint")
     if checkpoint.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
         raise ValueError("unsupported checkpoint schema version")
     if _fixed_model_config(checkpoint.get("model_config")) != _fixed_model_config(
@@ -503,7 +498,6 @@ def _branch_contract(configuration: dict[str, Any]) -> dict[str, Any]:
     """Return fields that must remain identical across an exact-state branch."""
     contract = json.loads(json.dumps(configuration))
     # 发布编号只用于选择结构，恢复时单独校验实际结构与几何参数。
-    contract.pop("profile", None)
     contract.setdefault("frame_refinement", CHECKPOINT_REFINEMENT)
     contract["model"] = normalize_model_config(contract["model"])
     contract["loss"].setdefault("remote_negative_weight", 1.0)
@@ -591,11 +585,8 @@ def _run_training_impl(
     device: str | None = None,
     progress: bool = False,
     resume_state_path: str | Path | None = None,
-    ablation: AblationSpec | None = None,
 ) -> dict[str, Any]:
     config.validate()
-    if ablation is None:
-        ablation = AblationSpec(config.default_variant)
     device_name = device or config.training.device
     runtime = prepare_device(device_name, num_threads=config.training.num_threads)
     torch_device = runtime.device
@@ -619,8 +610,7 @@ def _run_training_impl(
     }
     validation_manifest_digest = _manifest_identity_digest(validation_manifest)
     _write_json(run_dir / "dataset_manifest.json", manifest)
-    _write_json(run_dir / "ablation.json", ablation.to_dict())
-    model = build_model(config, ablation=ablation).to(torch_device)
+    model = build_model(config).to(torch_device)
     initialization: dict[str, Any] | None = None
     criterion = _build_criterion(config)
     optimizer = torch.optim.AdamW(
@@ -643,7 +633,7 @@ def _run_training_impl(
             raise ValueError("training state branch contract does not match configuration")
         if state.get("dataset_manifest_sha256") != manifest_digest:
             raise ValueError("training state dataset manifest does not match current data")
-        _validate_checkpoint_contract(state["best_checkpoint"], config, ablation=ablation)
+        _validate_checkpoint_contract(state["best_checkpoint"], config)
         initialization = state["best_checkpoint"].get("full_initialization")
         model.load_state_dict(state["model_state"], strict=True)
         optimizer.load_state_dict(state["optimizer_state"])
@@ -812,7 +802,7 @@ def _run_training_impl(
                 "resolution": configuration["resolution"],
                 "validation_manifest_sha256": validation_manifest_digest,
                 "full_initialization": initialization,
-                "ablation": ablation.to_dict(),
+                "model_name": "TraceFormer",
                 "training_seed": config.training.seed,
                 "training_stage": config.training.stage,
                 "duration_ms": config.dataset.duration_ms,

@@ -1,5 +1,4 @@
-# C101 流式主模型，C80 v6，按事件到达顺序处理。
-profile: C101
+# TraceFormer 按事件到达顺序处理输入。
 resolution:
   width: 346
   height: 260

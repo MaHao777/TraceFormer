@@ -13,12 +13,11 @@ from traceformer.config import DEFAULT_CONFIG, load_config
 from traceformer.data import NPZEventDataset
 from traceformer.inference import run_predictions
 from traceformer.training.engine import _dataset_manifest, _run_training_impl, _write_json
-from traceformer.variants import PaperSpec
 
 
 def _parser(action):
     parser = argparse.ArgumentParser(prog=f"traceformer-{action}")
-    parser.add_argument("--config", type=Path, help="默认 configs/c101.yaml")
+    parser.add_argument("--config", type=Path, help="默认 configs/traceformer.yaml")
     parser.add_argument("--data-root", type=Path, help="directory containing train/val/test")
     parser.add_argument("--num-threads", type=int)
     if action != "preprocess":
@@ -31,7 +30,7 @@ def _config(args):
     if args.data_root is not None:
         config = replace(config, dataset=replace(config.dataset, root=args.data_root.resolve()))
     changes = {}
-    if config.profile and hasattr(args, "checkpoint"):
+    if hasattr(args, "checkpoint"):
         changes["device"] = "cpu"
     for name in ("device", "num_threads", "epochs", "max_train_files", "max_val_files"):
         if getattr(args, name, None) is not None:
@@ -90,7 +89,6 @@ def train():
     parser.add_argument("--max-val-files", type=int)
 
     def operation(args, config):
-        spec = PaperSpec(config.default_variant)
         if config.training.device == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.allow_tf32 = False
@@ -102,7 +100,6 @@ def train():
             device=config.training.device,
             progress=True,
             resume_state_path=args.resume_state,
-            ablation=spec,
         )
 
     _execute(parser, operation)

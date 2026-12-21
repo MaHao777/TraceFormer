@@ -1,9 +1,9 @@
 import pytest
 import torch
 
+from traceformer import build_model
 from traceformer.config import load_config
 from traceformer.models.causal_stream import CausalStream
-from traceformer.variants import build_model
 
 
 @torch.inference_mode()
@@ -43,7 +43,7 @@ def test_prior_only_patch():
     torch.testing.assert_close(patches, expected)
 
 
-def test_c101_initialization_and_gradients():
+def test_traceformer_initialization_and_gradients():
     # 取自清理前的 CPU 初始化，防止更改层顺序导致训练起点漂移。
     torch.manual_seed(37)
     model = build_model(load_config())

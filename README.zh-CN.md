@@ -2,13 +2,11 @@
 
 [English](README.md)
 
-C101 使用运动先验约束多尺度时空锥注意力窗口，直接对原始事件分类，无后处理。
+TraceFormer 使用运动先验约束多尺度时空锥注意力窗口，直接对原始事件分类，无后处理。
 
-| 模型 | 输入与注意力 | 结构 | 参数量 | 选中轮次 | 阈值 |
-|---|---|---|---:|---:|---:|
-| [C101](configs/c101.yaml) | 仅使用到达前缀，过去锥 | C80 v6 | 97,859 | 45 | 0.75 |
+[发布配置](configs/traceformer.yaml)对应的模型有 97,859 个参数。发布权重来自第 45 轮训练，验证集校准阈值为 0.75。
 
-C101 在 6 × 6 像素、50 毫秒的块上使用两层注意力。三组锥窗的最大空间半径和历史步数分别为 (5, 2)、(3, 4)、(2, 8)，空间范围随历史距离扩大。首事件建立当前块的查询，已结束的块提供历史摘要。每个事件到达即可分类，无需等待块结束。
+TraceFormer 在 6 × 6 像素、50 毫秒的块上使用两层注意力。三组锥窗的最大空间半径和历史步数分别为 (5, 2)、(3, 4)、(2, 8)，空间范围随历史距离扩大。首事件建立当前块的查询，已结束的块提供历史摘要。每个事件到达即可分类，无需等待块结束。
 
 ## 快速使用
 
@@ -38,10 +36,10 @@ EV-UAV 根目录包含 `train`、`val`、`test`。每个 NPZ 包含一维结构�
 ```powershell
 $data = "data/ev-uav"
 traceformer-predict --input-dir "$data/test" --output-dir outputs/prediction
-traceformer-evaluate --data-root $data --split test --output-dir outputs/c101_test
+traceformer-evaluate --data-root $data --split test --output-dir outputs/traceformer_test
 ```
 
-默认使用 CPU，每包 512 个事件，可用 --packet-events 调整。阈值读取自[权重](weights/c101.pt)。预测按原顺序写入 predictions/*.npz，指标写入 metrics.json。
+默认使用 CPU，每包 512 个事件，可用 --packet-events 调整。阈值读取自[权重](weights/traceformer.pt)。预测按原顺序写入 predictions/*.npz，指标写入 metrics.json。
 
 ### EV-UAV 测试结果
 
@@ -49,7 +47,7 @@ traceformer-evaluate --data-root $data --split test --output-dir outputs/c101_te
 
 | 模型 | IoU | ACC | Pd | Fa（单位 10⁻⁴） | Score |
 |---|---:|---:|---:|---:|---:|
-| C101 流式 | 91.8955% | 96.5298% | 97.0352% | 0.067527 | 0.948872 |
+| TraceFormer 流式 | 91.8955% | 96.5298% | 97.0352% | 0.067527 | 0.948872 |
 
 ## 服务器复现
 
@@ -57,8 +55,8 @@ traceformer-evaluate --data-root $data --split test --output-dir outputs/c101_te
 
 ```powershell
 $data = "data/ev-uav"
-$run = "outputs/retrain_c101"
-traceformer-train --config configs/c101.yaml --device cuda --data-root $data --output-dir $run
+$run = "outputs/retrain_traceformer"
+traceformer-train --config configs/traceformer.yaml --device cuda --data-root $data --output-dir $run
 traceformer-evaluate --config "$run/config.yaml" --checkpoint "$run/best.pt" --data-root $data --split val --output-dir "$run/final_val"
 python scripts/select_validation_threshold.py $run --data-root $data --low-fa
 traceformer-evaluate --config "$run/config.yaml" --checkpoint "$run/calibrated.pt" --data-root $data --split test --output-dir "$run/test"

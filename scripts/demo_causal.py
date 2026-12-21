@@ -4,7 +4,7 @@ import torch
 from traceformer import MillisecondStream, load_config, load_model
 
 if __name__ == "__main__":
-    # 从仓库根目录读取 C101 的发布配置和验证集校准权重。
+    # 从仓库根目录读取 TraceFormer 的发布配置和验证集校准权重。
     model, state = load_model(load_config())
     torch.set_num_threads(4)
     stream = MillisecondStream(model)

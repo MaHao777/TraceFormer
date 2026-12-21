@@ -28,9 +28,7 @@ DEFAULT_CONE_WINDOWS = (
     ConeWindowConfig(4, 4),
     ConeWindowConfig(2, 8),
 )
-# 发布编号与历史权重中的结构编号分开，原始 checkpoint 无需改写。
-CHECKPOINT_VARIANT = "C80"
-DEFAULT_CONFIG = Path("configs/c101.yaml")
+DEFAULT_CONFIG = Path("configs/traceformer.yaml")
 
 
 @dataclass(frozen=True)
@@ -147,23 +145,18 @@ class TraceFormerConfig:
     training: TrainingConfig = TrainingConfig()
     loss: LossConfig = LossConfig()
     evaluation: EvaluationConfig = EvaluationConfig()
-    profile: str = "C101"
 
     @classmethod
     def default(cls) -> "TraceFormerConfig":
         return load_config()
 
     @property
-    def default_variant(self) -> str:
-        return CHECKPOINT_VARIANT
-
-    @property
     def default_checkpoint(self) -> Path:
-        return Path("weights/c101.pt")
+        return Path("weights/traceformer.pt")
 
     def validate(self) -> "TraceFormerConfig":
-        if self.profile != "C101" or self.model.architecture != "prefix_cone":
-            raise ValueError("C101 requires prefix_cone")
+        if self.model.architecture != "prefix_cone":
+            raise ValueError("TraceFormer requires prefix_cone")
         _positive_integer(self.resolution.width, "resolution width")
         _positive_integer(self.resolution.height, "resolution height")
         for name in ("token_dim", "num_layers", "num_heads"):
@@ -197,7 +190,7 @@ class TraceFormerConfig:
         if _finite_real(self.dataset.duration_ms, "duration_ms") <= 0:
             raise ValueError("duration_ms must be positive")
         if self.training.stage != "full":
-            raise ValueError("C101 requires full training")
+            raise ValueError("TraceFormer requires full training")
         if self.training.device not in {"cpu", "cuda"}:
             raise ValueError("training device must be 'cpu' or 'cuda'")
         _positive_integer(self.training.epochs, "epochs")
@@ -248,7 +241,7 @@ class TraceFormerConfig:
         if not 0 <= minimum_lr_ratio <= 1:
             raise ValueError("min_learning_rate_ratio must be in [0,1]")
         if self.training.lr_schedule != "legacy_cosine":
-            raise ValueError("C101 requires legacy_cosine")
+            raise ValueError("TraceFormer requires legacy_cosine")
         state_interval = self.training.save_training_state_interval
         if isinstance(state_interval, bool) or not isinstance(state_interval, Integral) or state_interval < 0:
             raise ValueError("save_training_state_interval must be non-negative")
@@ -261,7 +254,7 @@ class TraceFormerConfig:
         if _finite_real(self.training.gradient_clip_norm, "gradient_clip_norm") <= 0:
             raise ValueError("gradient_clip_norm must be positive")
         if self.training.mixed_precision is not False:
-            raise ValueError("C101 requires FP32 training")
+            raise ValueError("TraceFormer requires FP32 training")
         for name in ("max_train_files", "max_val_files"):
             value = getattr(self.training, name)
             if value is not None:
@@ -279,7 +272,7 @@ class TraceFormerConfig:
         if _finite_real(self.loss.lambda_dice, "loss lambda_dice") <= 0:
             raise ValueError("loss lambda_dice must be positive")
         if _finite_real(self.loss.remote_negative_weight, "remote_negative_weight") != 1:
-            raise ValueError("C101 requires remote_negative_weight = 1")
+            raise ValueError("TraceFormer requires remote_negative_weight = 1")
         _positive_integer(
             self.loss.false_alarm_topk_per_frame,
             "loss false_alarm_topk_per_frame",
@@ -318,7 +311,7 @@ class TraceFormerConfig:
 
 
 def normalize_training_config(values):
-    # 兼容旧 C101 运行目录的配置和断点，仅忽略未启用的实验选项。
+    # 兼容旧 TraceFormer 运行目录的配置和断点，仅忽略未启用的实验选项。
     defaults = {
         "spatial_jitter": False,
         "spatial_flip": False,
@@ -354,7 +347,6 @@ def load_config(path: Path | str = DEFAULT_CONFIG) -> TraceFormerConfig:
     if not isinstance(raw, dict):
         raise ValueError("configuration must be a YAML mapping")
     allowed_sections = {
-        "profile",
         "resolution",
         "model",
         "inference",
@@ -378,9 +370,8 @@ def load_config(path: Path | str = DEFAULT_CONFIG) -> TraceFormerConfig:
                 for value in raw_model["cone_windows"]
             )
         if raw.get("frame_refinement", CHECKPOINT_REFINEMENT) != CHECKPOINT_REFINEMENT:
-            raise ValueError("C101 requires the original initialization metadata")
+            raise ValueError("TraceFormer requires the original initialization metadata")
         config = TraceFormerConfig(
-            profile=raw.get("profile", "C101"),
             resolution=ResolutionConfig(**raw.get("resolution", {})),
             model=ModelConfig(**raw_model),
             inference=InferenceConfig(**raw.get("inference", {})),

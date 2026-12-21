@@ -9,6 +9,7 @@ import torch
 from sklearn.metrics import average_precision_score
 
 from traceformer.data import NPZEventDataset
+from traceformer.models import build_model
 from traceformer.scoring import BinaryCounts, score_binary
 from traceformer.training.engine import (
     _dataset_manifest,
@@ -19,7 +20,6 @@ from traceformer.training.engine import (
     _write_json,
 )
 from traceformer.training.runtime import prepare_device
-from traceformer.variants import PaperSpec, build_model
 
 
 def load_model(config, checkpoint_path=None, *, device="cpu"):
@@ -31,12 +31,11 @@ def load_model(config, checkpoint_path=None, *, device="cpu"):
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
     checkpoint = torch.load(checkpoint_path, map_location=runtime.device, weights_only=True)
-    spec = PaperSpec(**checkpoint["ablation"])
-    _validate_checkpoint_contract(checkpoint, config, ablation=spec)
+    _validate_checkpoint_contract(checkpoint, config)
     threshold = checkpoint["decision_threshold"]
     if not np.isfinite(threshold) or not 0 <= threshold <= 1:
         raise ValueError("invalid checkpoint threshold")
-    model = build_model(config, ablation=spec).to(runtime.device).eval()
+    model = build_model(config).to(runtime.device).eval()
     model.load_state_dict(checkpoint["model_state"], strict=True)
     return model, checkpoint
 
@@ -57,7 +56,7 @@ def run_predictions(
     if checkpoint_path is None:
         checkpoint_path = config.default_checkpoint
     model, checkpoint = load_model(config, checkpoint_path, device=device)
-    # C101 默认按已核验的分包方式回放；复算已保存的预测时无需再次推理。
+    # TraceFormer 默认按已核验的分包方式回放；复算已保存的预测时无需再次推理。
     if packet_events is None and predictions_dir is None:
         packet_events = 512
     if packet_events is not None:
@@ -142,7 +141,7 @@ def run_predictions(
     report = {
         "threshold": threshold,
         "checkpoint_sha256": _file_sha256(Path(checkpoint_path)),
-        "ablation": checkpoint["ablation"],
+        "model_name": checkpoint["model_name"],
         "split": split,
         "architecture": config.model.architecture,
         "parameters": sum(p.numel() for p in model.parameters()),
@@ -154,8 +153,6 @@ def run_predictions(
     }
     if packet_events is not None:
         report["packet_events"] = packet_events
-    if config.profile:
-        report["profile"] = config.profile
     if evaluate:
         metrics = _metrics_at_threshold(rows, config, 0.5)
         report.update({key: metrics[key] for key in ("competition", "event", "ev_uav_compatible")})

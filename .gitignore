@@ -10,7 +10,7 @@
 *.npz
 !/weights/
 /weights/*
-!/weights/c101.pt
+!/weights/traceformer.pt
 
 # 编辑器、缓存和构建文件
 .vscode/

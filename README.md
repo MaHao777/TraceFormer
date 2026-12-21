@@ -2,13 +2,11 @@
 
 [中文说明](README.zh-CN.md)
 
-C101 classifies each event using motion-guided multiscale spatiotemporal cone attention without postprocessing.
+TraceFormer classifies each event using motion-guided multiscale spatiotemporal cone attention without postprocessing.
 
-| Profile | Attention | Checkpoint variant | Parameters | Epoch | Threshold |
-|---|---|---|---:|---:|---:|
-| [C101](configs/c101.yaml) | Past only | C80 v6 | 97,859 | 45 | 0.75 |
+The [release configuration](configs/traceformer.yaml) defines a 97,859-parameter model. The checkpoint from epoch 45 uses a validation-calibrated threshold of 0.75.
 
-C101 uses two layers over 6 × 6 pixel blocks spanning 50 ms. Its three (maximum radius, history length) pairs in block units are (5, 2), (3, 4) and (2, 8). The first event fixes the block query. Only completed blocks enter the history. Each arrival can be classified immediately.
+TraceFormer uses two layers over 6 × 6 pixel blocks spanning 50 ms. Its three (maximum radius, history length) pairs in block units are (5, 2), (3, 4) and (2, 8). The first event fixes the block query. Only completed blocks enter the history. Each arrival can be classified immediately.
 
 ## Quick start
 
@@ -38,10 +36,10 @@ Each EV-UAV split contains NPZ files with a structured array named `ev`. Coordin
 ```powershell
 $data = "data/ev-uav"
 traceformer-predict --input-dir "$data/test" --output-dir outputs/prediction
-traceformer-evaluate --data-root $data --split test --output-dir outputs/c101_test
+traceformer-evaluate --data-root $data --split test --output-dir outputs/traceformer_test
 ```
 
-CPU inference defaults to 512 events per packet. Use --packet-events to adjust. The [checkpoint](weights/c101.pt) includes the validation threshold. Predictions retain event order in predictions/*.npz. See metrics.json for scores.
+CPU inference defaults to 512 events per packet. Use --packet-events to adjust. The [checkpoint](weights/traceformer.pt) includes the validation threshold. Predictions retain event order in predictions/*.npz. See metrics.json for scores.
 
 ### EV-UAV test results
 
@@ -49,7 +47,7 @@ The 24 sequences contain 2,074,586 events. Under the competition protocol, ACC i
 
 | Model | IoU | ACC | Pd | Fa (10⁻⁴) | Score |
 |---|---:|---:|---:|---:|---:|
-| C101 streaming | 91.8955% | 96.5298% | 97.0352% | 0.067527 | 0.948872 |
+| TraceFormer streaming | 91.8955% | 96.5298% | 97.0352% | 0.067527 | 0.948872 |
 
 ## Server reproduction
 
@@ -57,8 +55,8 @@ Train for 48 epochs with seed 37. Select the best validation score and calibrate
 
 ```powershell
 $data = "data/ev-uav"
-$run = "outputs/retrain_c101"
-traceformer-train --config configs/c101.yaml --device cuda --data-root $data --output-dir $run
+$run = "outputs/retrain_traceformer"
+traceformer-train --config configs/traceformer.yaml --device cuda --data-root $data --output-dir $run
 traceformer-evaluate --config "$run/config.yaml" --checkpoint "$run/best.pt" --data-root $data --split val --output-dir "$run/final_val"
 python scripts/select_validation_threshold.py $run --data-root $data --low-fa
 traceformer-evaluate --config "$run/config.yaml" --checkpoint "$run/calibrated.pt" --data-root $data --split test --output-dir "$run/test"
